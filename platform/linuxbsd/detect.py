@@ -155,6 +155,12 @@ def update_compiler_paths_from_cc(env: "SConsEnvironment"):
         cxx_name = "g++"
         ar_name = "gcc-ar"
         ranlib_name = "gcc-ranlib"
+    elif "zig" in os.path.basename(env["CC"]):
+        zig_path = env.WhereIs(env["CC"])
+        env["CXX"] = f"{zig_path} c++"
+        env["AR"] = f"{zig_path} ar"
+        env["RANLIB"] = f"{zig_path} ranlib"
+        return
     else:
         print_error("Path inference for other commands from your specified CC is not yet supported.")
         sys.exit(255)
@@ -200,6 +206,7 @@ def configure(env: "SConsEnvironment"):
     # Convenience check to enforce the use_llvm overrides when CC is clang.
     env["use_llvm"] = env["use_llvm"] or "clang" in os.path.basename(env["CC"])
     use_gcc = not env["use_llvm"] and "gcc" in os.path.basename(env["CC"])
+    use_zig = not env["use_llvm"] and "zig" in os.path.basename(env["CC"])
 
     if env["use_llvm"] and "clang" not in os.path.basename(env["CC"]):
         # Configure the default CC to clang.
@@ -212,7 +219,7 @@ def configure(env: "SConsEnvironment"):
     if not cc_path:
         print_error(f'C compiler "{env["CC"]}" not found or not executable.')
         sys.exit(255)
-    env["CC"] = cc_path
+    env["CC"] = f"{cc_path} cc" if use_zig else cc_path
 
     # Detect compilation architecture and target triple.
 
@@ -229,6 +236,8 @@ def configure(env: "SConsEnvironment"):
         if not target_arch:
             # TODO: Supports various distributions/BSDs.
             target_triple = default_target_triples.get(env["arch"], "")
+            if use_zig and env["arch"] == "x86_32":
+                target_triple = "x86-linux-gnu"
         elif target_arch != env["arch"]:
             print_error(
                 f"The specified architecture {env['arch']} does not match the specified triple {env['target_triple']}."
@@ -319,11 +328,19 @@ def configure(env: "SConsEnvironment"):
 
     # CPU architecture flags.
     if env["arch"] == "rv64":
-        # G = General-purpose extensions, C = Compression extension (very common).
-        env.Append(CCFLAGS=["-march=rv64gc"])
+        if use_zig:
+            # baseline_rv64 = +a+c+d+i+m.
+            env.Append(CCFLAGS=["-mcpu=baseline_rv64+f+zicsr+zifencei"])
+        else:
+            # G = General-purpose extensions (+a+d+i+m+f+zicsr+zifencei),
+            # C = Compression extension (very common).
+            env.Append(CCFLAGS=["-march=rv64gc"])
     elif env["arch"] == "loongarch64":
-        env.Append(CCFLAGS=["-march=loongarch64", "-mabi=lp64d"])
-        env.Append(LINKFLAGS=["-mabi=lp64d"])
+        if use_zig:
+            env.Append(CCFLAGS=["-mcpu=generic_la64+d"])
+        else:
+            env.Append(CCFLAGS=["-march=loongarch64", "-mabi=lp64d"])
+            env.Append(LINKFLAGS=["-mabi=lp64d"])
 
     ## Compiler configuration
 
@@ -332,6 +349,8 @@ def configure(env: "SConsEnvironment"):
 
     if env["use_llvm"]:
         env.extra_suffix = ".llvm" + env.extra_suffix
+    elif use_zig:
+        env.extra_suffix = ".zig" + env.extra_suffix
 
     if env["library_type"] == "executable" and env["arch"] not in ["x86_32", "arm32"]:
         # PIE has a performance cost on 32-bit, and it's a niche target. Not worth the tradeoff.
@@ -416,6 +435,9 @@ def configure(env: "SConsEnvironment"):
             env.Append(CCFLAGS=["-fsanitize-recover=memory"])
             env.Append(LINKFLAGS=["-fsanitize=memory"])
 
+    elif use_zig:
+        env.Append(CCFLAGS="-fno-sanitize=undefined")
+
     env.Append(CCFLAGS=["-ffp-contract=off"])
 
     if env["debug_symbols"]:
@@ -426,13 +448,14 @@ def configure(env: "SConsEnvironment"):
 
     # LTO
 
+    lto_auto_thin = env["use_llvm"] or use_zig
     if env["lto"] == "auto":  # Enable LTO for production.
-        env["lto"] = "thin" if env["use_llvm"] else "full"
+        env["lto"] = "thin" if lto_auto_thin else "full"
 
     if env["lto"] != "none":
         if env["lto"] == "thin":
-            if not env["use_llvm"]:
-                print_error("ThinLTO is only compatible with LLVM, use `use_llvm=yes` or `lto=full`.")
+            if not lto_auto_thin:
+                print_error("ThinLTO is only compatible with LLVM or Zig, use `use_llvm=yes` or `lto=full`.")
                 sys.exit(255)
             env.Append(CCFLAGS=["-flto=thin"])
             env.Append(LINKFLAGS=["-flto=thin"])
